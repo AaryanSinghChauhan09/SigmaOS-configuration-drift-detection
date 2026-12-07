@@ -1,164 +1,173 @@
-//! SigmaOS-configuration-drift-detection — CLI over the persistent configuration store.
+//! SigmaOS-configuration-drift-detection — aide/etckeeper-style CLI.
 //!
 //! Commands:
-//!   configuration add <id> <name> [kind] [detail]
-//!   configuration list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//!   snapshot <root> <name> [--prefix P] [--skip DIR]...
+//!   check <root> <name> [--prefix P] [--skip DIR]...
+//!   show <name>                              dump manifest
+//!   list                                   list manifests
+//!   delete <name>
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_CONFIGURATION_DRIFT_DETECTION_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/configuration-drift-detection.db`.
+//! Manifests: $SIGMAOS_DRIFT_DIR or
+//! $XDG_STATE_HOME/sigmaos/config-drift/<name>.tsv.
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use configuration_drift_detection::{Configuration, ConfigurationDriftDetection, Event};
+use configuration_drift_detection::{
+    check, delete_manifest, list_manifests, load_manifest, snapshot, Change,
+};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("sigmaos-configuration-drift-detection: {msg}");
-    ExitCode::FAILURE
+    eprintln!("sigmaos-drift: {msg}");
+    ExitCode::from(1)
 }
 
-fn usage() -> ! {
+fn usage() -> ExitCode {
     eprintln!(
-        "usage: sigmaos-configuration-drift-detection [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 configuration add <id> <name> [kind] [detail]\n\
-         \x20 configuration list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
+        "usage: sigmaos-drift <snapshot|check|show|list|delete> ...\n\
+         \x20 snapshot <root> <name> [--prefix P] [--skip DIR]...\n\
+         \x20 check <root> <name> [--prefix P] [--skip DIR]...\n\
+         \x20 show <name>\n\
+         \x20 list\n\
+         \x20 delete <name>"
     );
-    std::process::exit(2);
+    ExitCode::from(2)
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_CONFIGURATION_DRIFT_DETECTION_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/configuration-drift-detection.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME").ok().map(|h| {
-                PathBuf::from(h).join(".local/state/sigmaos/configuration-drift-detection.db")
-            })
-        })
-        .unwrap_or_else(|| PathBuf::from("configuration-drift-detection.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
+fn flag_value(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+fn skips(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--skip" {
+            if let Some(v) = args.get(i + 1) {
+                out.push(v.clone());
+                i += 2;
+                continue;
             }
-        } else {
-            rest.push(a.clone());
         }
+        i += 1;
     }
-    Ok((path, rest))
+    out
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn print_change(path: &str, c: &Change) {
+    match c {
+        Change::Added => println!("ADDED    {path}"),
+        Change::Removed => println!("REMOVED  {path}"),
+        Change::Changed { old, new } => println!(
+            "CHANGED  {path}\t{} -> {} B\tsha {} -> {}",
+            old.size,
+            new.size,
+            &old.sha256[..old.sha256.len().min(12)],
+            &new.sha256[..new.sha256.len().min(12)]
+        ),
+    }
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
-    }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let Some(cmd) = args.first() else {
+        return usage();
     };
-    let mut store = match ConfigurationDriftDetection::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "configuration" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_configuration(Configuration {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
+    match cmd.as_str() {
+        "snapshot" => {
+            let (Some(root), Some(name)) = (args.get(1), args.get(2)) else {
+                return usage();
+            };
+            let prefix = flag_value(&args, "--prefix").unwrap_or_else(|| root.clone());
+            let skip = skips(&args);
+            let root_path = Path::new(root);
+            if !root_path.is_dir() {
+                return fail(format!("{root}: not a directory"));
             }
-            Some("list") => {
-                for it in store.configurations() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
+            match snapshot(root_path, &prefix, name, &skip) {
+                Ok((m, errs)) => {
+                    println!("{}: {} files recorded ({} errors)", name, m.len(), errs);
+                    if errs > 0 {
+                        return ExitCode::from(1);
+                    }
+                    ExitCode::SUCCESS
                 }
+                Err(e) => fail(format!("snapshot failed: {e}")),
             }
-            _ => usage(),
+        }
+        "check" => {
+            let (Some(root), Some(name)) = (args.get(1), args.get(2)) else {
+                return usage();
+            };
+            let prefix = flag_value(&args, "--prefix").unwrap_or_else(|| root.clone());
+            let skip = skips(&args);
+            let baseline = match load_manifest(name) {
+                Ok(m) => m,
+                Err(e) => return fail(format!("cannot load manifest {name}: {e}")),
+            };
+            match check(Path::new(root), &prefix, &baseline, &skip) {
+                Ok((changes, errs)) => {
+                    for (path, c) in &changes {
+                        print_change(path, c);
+                    }
+                    println!(
+                        "{}: {} changes ({} files hashed, {} errors)",
+                        name,
+                        changes.len(),
+                        baseline.len(),
+                        errs
+                    );
+                    if changes.is_empty() && errs == 0 {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                Err(e) => fail(format!("check failed: {e}")),
+            }
+        }
+        "show" => {
+            let Some(name) = args.get(1) else {
+                return usage();
+            };
+            match load_manifest(name) {
+                Ok(m) => {
+                    for (path, e) in &m {
+                        println!("{path}\t{}\t{}\t{}", e.sha256, e.size, e.mtime);
+                    }
+                    println!("{} entries", m.len());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(format!("cannot load {name}: {e}")),
+            }
+        }
+        "list" => match list_manifests() {
+            Ok(names) => {
+                for n in names {
+                    match load_manifest(&n) {
+                        Ok(m) => println!("{n}\t{} entries", m.len()),
+                        Err(_) => println!("{n}"),
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(format!("cannot list: {e}")),
         },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        "delete" => {
+            let Some(name) = args.get(1) else {
+                return usage();
+            };
+            match delete_manifest(name) {
+                Ok(()) => {
+                    println!("deleted {name}");
+                    ExitCode::SUCCESS
                 }
+                Err(e) => fail(format!("delete failed: {e}")),
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("configurations: {}", store.configuration_count());
-            println!("events: {}", store.event_count());
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }

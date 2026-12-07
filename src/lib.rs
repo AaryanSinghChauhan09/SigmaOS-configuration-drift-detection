@@ -1,251 +1,454 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-configuration-drift-detection: configuration drift detection component model.
+//! SigmaOS-configuration-drift-detection: real file-integrity drift
+//! detection (aide/etckeeper-style).
 //!
-//! Real implementation: configurations, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! `snapshot` walks configured paths and records `sha256:size:mtime`
+//! per file into a TSV manifest. `check` re-walks and reports
+//! added/removed/changed entries. `diff` shows old-vs-new field
+//! changes. Manifests live under XDG state
+//! (`$SIGMAOS_DRIFT_DIR` override).
+//!
+//! Hashing uses the system `sha256sum(1)` (env `SIGMAOS_SHA256SUM`),
+//! like aide's sha256 helper — no crypto deps.
 
 use std::collections::BTreeMap;
-use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::UNIX_EPOCH;
 
+/// One file's recorded state.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Configuration {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+pub struct Entry {
+    /// SHA-256 hex.
+    pub sha256: String,
+    /// Size bytes.
+    pub size: u64,
+    /// mtime secs.
+    pub mtime: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+/// Manifest name → sorted path→entry map.
+pub type Manifest = BTreeMap<String, Entry>;
+
+/// Default state dir.
+pub fn state_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("SIGMAOS_DRIFT_DIR") {
+        return PathBuf::from(d);
+    }
+    std::env::var("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+        .join("sigmaos/config-drift")
 }
 
-#[derive(Debug)]
-pub enum ConfigurationDriftDetectionError {
-    EmptyConfigurationName,
-    DuplicateConfiguration(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
+/// Manifest file path (callers must `validate_name` first).
+pub fn manifest_path(name: &str) -> PathBuf {
+    state_dir().join(format!("{name}.tsv"))
 }
 
-impl fmt::Display for ConfigurationDriftDetectionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyConfigurationName => write!(f, "configuration name must not be empty"),
-            Self::DuplicateConfiguration(id) => write!(f, "duplicate configuration {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
-        }
-    }
+fn sha256_bin() -> String {
+    std::env::var("SIGMAOS_SHA256SUM").unwrap_or_else(|_| "sha256sum".to_string())
 }
 
-impl std::error::Error for ConfigurationDriftDetectionError {}
-
-pub struct ConfigurationDriftDetection {
-    pub name: String,
-    configurations: BTreeMap<String, Configuration>,
-    events: BTreeMap<String, Event>,
+/// sha256 hex of a file via sha256sum(1).
+pub fn hash_file(path: &Path) -> io::Result<String> {
+    let out = Command::new(sha256_bin()).arg("--").arg(path).output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!(
+            "sha256sum failed for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    // "<hex>  <path>" or "<hex> *<path>"
+    Ok(text.split_whitespace().next().unwrap_or("").to_string())
 }
 
-impl ConfigurationDriftDetection {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            configurations: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
-    }
+/// mtime secs since epoch.
+pub fn mtime_secs(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
-    pub fn add_configuration(
-        &mut self,
-        item: Configuration,
-    ) -> Result<(), ConfigurationDriftDetectionError> {
-        if item.name.trim().is_empty() {
-            return Err(ConfigurationDriftDetectionError::EmptyConfigurationName);
-        }
-        let id = item.id.clone();
-        if self.configurations.contains_key(&id) {
-            return Err(ConfigurationDriftDetectionError::DuplicateConfiguration(
-                id.clone(),
-            ));
-        }
-        self.configurations.insert(id, item);
-        Ok(())
-    }
-
-    pub fn configuration_count(&self) -> usize {
-        self.configurations.len()
-    }
-
-    pub fn get_configuration(&self, id: &str) -> Option<&Configuration> {
-        self.configurations.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), ConfigurationDriftDetectionError> {
-        if event.subject.trim().is_empty() {
-            return Err(ConfigurationDriftDetectionError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn configurations(&self) -> impl Iterator<Item = &Configuration> {
-        self.configurations.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.configurations.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, ConfigurationDriftDetectionError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(ConfigurationDriftDetectionError::Io(e)),
+/// Recursively collect regular files under `root` → sorted relpaths.
+/// Skips symlinks, hidden dirs named in `skip_dirs`.
+pub fn collect_files(root: &Path, skip_dirs: &[String]) -> io::Result<Vec<(String, PathBuf)>> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("cannot read {}: {e}", dir.display()),
+                ));
+            }
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || ConfigurationDriftDetectionError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_configuration(Configuration {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
+        for e in entries.flatten() {
+            let p = e.path();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if skip_dirs.iter().any(|s| s == &name) {
+                    continue;
                 }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
+                stack.push(p);
+            } else if ft.is_file() {
+                let Ok(rel) = p.strip_prefix(root) else {
+                    continue;
+                };
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if !rel.contains('\t') && !rel.contains('\n') {
+                    out.push((rel, p));
                 }
-                _ => return Err(bad()),
             }
         }
-        Ok(store)
     }
+    out.sort();
+    Ok(out)
+}
+
+/// Snapshot `root` into a manifest named `name`.
+/// `prefix` is prepended to relpaths (e.g. "/etc").
+pub fn snapshot(
+    root: &Path,
+    prefix: &str,
+    name: &str,
+    skip_dirs: &[String],
+) -> io::Result<(Manifest, usize)> {
+    validate_name(name)?;
+    let files = collect_files(root, skip_dirs)?;
+    let mut m = Manifest::new();
+    let mut errors = 0usize;
+    for (rel, path) in &files {
+        let key = format!("{prefix}/{rel}");
+        match (hash_file(path), fs::metadata(path)) {
+            (Ok(h), Ok(md)) => {
+                let mtime = md
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                m.insert(
+                    key,
+                    Entry {
+                        sha256: h,
+                        size: md.len(),
+                        mtime,
+                    },
+                );
+            }
+            _ => errors += 1,
+        }
+    }
+    save_manifest(name, &m)?;
+    Ok((m, errors))
+}
+
+/// Validate manifest name (no traversal).
+fn validate_name(name: &str) -> io::Result<()> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("bad manifest name: {name:?}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Render manifest TSV: `P\t<path>` header? Keep simple:
+/// lines `<path>\t<sha256>\t<size>\t<mtime>` sorted by path.
+pub fn render_manifest(m: &Manifest) -> String {
+    let mut s = String::new();
+    for (path, e) in m {
+        s.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            path, e.sha256, e.size, e.mtime
+        ));
+    }
+    s
+}
+
+/// Parse manifest TSV.
+pub fn parse_manifest(text: &str) -> io::Result<Manifest> {
+    let mut m = Manifest::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut it = line.split('\t');
+        let (Some(path), Some(sha), Some(size), Some(mtime)) =
+            (it.next(), it.next(), it.next(), it.next())
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bad manifest line {}", i + 1),
+            ));
+        };
+        m.insert(
+            path.to_string(),
+            Entry {
+                sha256: sha.to_string(),
+                size: size.parse().unwrap_or(0),
+                mtime: mtime.parse().unwrap_or(0),
+            },
+        );
+    }
+    Ok(m)
+}
+
+/// Save manifest atomically (tmp+rename).
+pub fn save_manifest(name: &str, m: &Manifest) -> io::Result<()> {
+    validate_name(name)?;
+    let dir = state_dir();
+    fs::create_dir_all(&dir)?;
+    let path = manifest_path(name);
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, render_manifest(m))?;
+    fs::rename(&tmp, &path)
+}
+
+/// Load manifest by name.
+pub fn load_manifest(name: &str) -> io::Result<Manifest> {
+    validate_name(name)?;
+    parse_manifest(&fs::read_to_string(manifest_path(name))?)
+}
+
+/// List manifest names (sorted).
+pub fn list_manifests() -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    let dir = state_dir();
+    match fs::read_dir(&dir) {
+        Ok(entries) => {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|x| x == "tsv") {
+                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                        names.push(stem.to_string());
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Delete manifest.
+pub fn delete_manifest(name: &str) -> io::Result<()> {
+    validate_name(name)?;
+    match fs::remove_file(manifest_path(name)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no manifest {name}"),
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+/// What changed for one path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// New path not in baseline.
+    Added,
+    /// Path missing now.
+    Removed,
+    /// Content/size/mtime differs.
+    Changed {
+        /// Old entry.
+        old: Entry,
+        /// New entry.
+        new: Entry,
+    },
+}
+
+/// Compare live scan of `root` (with same prefix/skip rules) against
+/// `baseline` → map of path→Change. Returns (changes, scan_errors).
+pub fn check(
+    root: &Path,
+    prefix: &str,
+    baseline: &Manifest,
+    skip_dirs: &[String],
+) -> io::Result<(BTreeMap<String, Change>, usize)> {
+    let files = collect_files(root, skip_dirs)?;
+    let mut current = Manifest::new();
+    let mut errors = 0usize;
+    for (rel, path) in &files {
+        let key = format!("{prefix}/{rel}");
+        match (hash_file(path), fs::metadata(path)) {
+            (Ok(h), Ok(md)) => {
+                current.insert(
+                    key.clone(),
+                    Entry {
+                        sha256: h,
+                        size: md.len(),
+                        mtime: mtime_secs(path),
+                    },
+                );
+            }
+            _ => errors += 1,
+        }
+    }
+    // only consider baseline entries under this prefix — a manifest
+    // may cover several roots, each checked separately
+    let pfx = format!("{prefix}/");
+    let scoped: Manifest = baseline
+        .iter()
+        .filter(|(k, _)| k.starts_with(&pfx))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    let mut changes = BTreeMap::new();
+    for (path, new) in &current {
+        match scoped.get(path) {
+            None => {
+                changes.insert(path.clone(), Change::Added);
+            }
+            Some(old) if old != new => {
+                changes.insert(
+                    path.clone(),
+                    Change::Changed {
+                        old: old.clone(),
+                        new: new.clone(),
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+    for path in scoped.keys() {
+        if !current.contains_key(path) {
+            changes.insert(path.clone(), Change::Removed);
+        }
+    }
+    Ok((changes, errors))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
-    fn sample_configuration(id: &str, name: &str) -> Configuration {
-        Configuration {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn fixture_env() -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "sigmaos-drift-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = root.join("cfg");
+        let state = root.join("state");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        (cfg, state)
     }
 
     #[test]
-    fn test_create() {
-        let m = ConfigurationDriftDetection::new("ConfigurationDriftDetection");
-        assert_eq!(m.name, "ConfigurationDriftDetection");
-        assert_eq!(m.configuration_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn manifest_roundtrip() {
+        let mut m = Manifest::new();
+        m.insert(
+            "/etc/hosts".into(),
+            Entry {
+                sha256: "ab".into(),
+                size: 100,
+                mtime: 123,
+            },
+        );
+        let p = parse_manifest(&render_manifest(&m)).unwrap();
+        assert_eq!(p, m);
     }
 
     #[test]
-    fn test_add_configuration() {
-        let mut m = ConfigurationDriftDetection::new("ConfigurationDriftDetection");
-        m.add_configuration(sample_configuration("a1", "Alpha"))
-            .unwrap();
-        assert_eq!(m.configuration_count(), 1);
-        assert!(m.get_configuration("a1").is_some());
+    fn name_validation() {
+        assert!(validate_name("snap-1_2.3").is_ok());
+        assert!(validate_name("../evil").is_err());
+        assert!(validate_name("a/b").is_err());
+        assert!(validate_name("").is_err());
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = ConfigurationDriftDetection::new("ConfigurationDriftDetection");
-        assert!(m
-            .add_configuration(sample_configuration("x", "   "))
-            .is_err());
+    fn snapshot_check_detects_drift() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let (cfg, state) = fixture_env();
+        std::env::set_var("SIGMAOS_DRIFT_DIR", &state);
+        fs::write(cfg.join("a.conf"), "v1\n").unwrap();
+        fs::create_dir_all(cfg.join("sub")).unwrap();
+        fs::write(cfg.join("sub/b.conf"), "keep\n").unwrap();
+
+        let (m, errs) = snapshot(&cfg, "/cfg", "base", &[]).unwrap();
+        assert_eq!(errs, 0);
+        assert_eq!(m.len(), 2);
+        assert!(m.contains_key("/cfg/a.conf"));
+
+        // no drift
+        let (changes, _) = check(&cfg, "/cfg", &m, &[]).unwrap();
+        assert!(changes.is_empty());
+
+        // modify a.conf, delete sub/b.conf, add c.conf
+        std::thread::sleep(std::time::Duration::from_millis(1100)); // mtime granularity
+        fs::write(cfg.join("a.conf"), "v2-changed\n").unwrap();
+        fs::remove_file(cfg.join("sub/b.conf")).unwrap();
+        fs::write(cfg.join("c.conf"), "new\n").unwrap();
+
+        let (changes, _) = check(&cfg, "/cfg", &m, &[]).unwrap();
+        assert!(matches!(
+            changes.get("/cfg/a.conf"),
+            Some(Change::Changed { .. })
+        ));
+        assert_eq!(changes.get("/cfg/sub/b.conf"), Some(&Change::Removed));
+        assert_eq!(changes.get("/cfg/c.conf"), Some(&Change::Added));
+
+        // save/check roundtrip via manifest file
+        save_manifest("snap2", &m).unwrap();
+        assert_eq!(load_manifest("snap2").unwrap(), m);
+        assert_eq!(
+            list_manifests().unwrap(),
+            vec!["base".to_string(), "snap2".to_string()]
+        );
+        delete_manifest("snap2").unwrap();
+        assert_eq!(list_manifests().unwrap(), vec!["base".to_string()]);
+
+        std::env::remove_var("SIGMAOS_DRIFT_DIR");
+        let _ = fs::remove_dir_all(cfg.parent().unwrap());
     }
 
     #[test]
-    fn test_duplicate_rejected() {
-        let mut m = ConfigurationDriftDetection::new("ConfigurationDriftDetection");
-        m.add_configuration(sample_configuration("x", "One"))
-            .unwrap();
-        assert!(m
-            .add_configuration(sample_configuration("x", "Two"))
-            .is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = ConfigurationDriftDetection::new("ConfigurationDriftDetection");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn skip_dirs_respected() {
+        let root = std::env::temp_dir().join(format!("sigmaos-drift-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("cache")).unwrap();
+        fs::write(root.join("cache/x"), "junk").unwrap();
+        fs::write(root.join("keep"), "yes").unwrap();
+        let files = collect_files(&root, &["cache".to_string()]).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].0.ends_with("keep"));
+        let _ = fs::remove_dir_all(&root);
     }
 }
