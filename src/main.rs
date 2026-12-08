@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-configuration-drift-detection — aide/etckeeper-style CLI.
 //!
 //! Commands:
