@@ -360,7 +360,7 @@ mod tests {
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_nanos()
         ));
         let cfg = root.join("cfg");
