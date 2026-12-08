@@ -395,7 +395,7 @@ mod tests {
 
     #[test]
     fn snapshot_check_detects_drift() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (cfg, state) = fixture_env();
         std::env::set_var("SIGMAOS_DRIFT_DIR", &state);
         fs::write(cfg.join("a.conf"), "v1\n").unwrap();
