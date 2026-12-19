@@ -1,6 +1,6 @@
 ---
 name: sigmaos-configuration-drift-detection-maintenance
-description: Maintain SigmaOS-configuration-drift-detection (system): Configuration Drift Detection
+description: "Maintain SigmaOS-configuration-drift-detection (system): Configuration Drift Detection"
 ---
 
 # SigmaOS-configuration-drift-detection Maintenance & Parity Skill
