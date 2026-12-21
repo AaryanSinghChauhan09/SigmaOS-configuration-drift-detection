@@ -7,7 +7,7 @@ description = "Configuration Drift Detection"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-configuration-drift-detection"]
 depends_on = []
 
 [maturity]
