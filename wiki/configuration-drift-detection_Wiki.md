@@ -1,6 +1,6 @@
 # SigmaOS-configuration-drift-detection Component Wiki
 
-Configuration Drift Detection
+Real file-integrity drift detection (aide/etckeeper-style).
 
 ## Component contract
 

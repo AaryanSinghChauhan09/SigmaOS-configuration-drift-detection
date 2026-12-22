@@ -1,6 +1,6 @@
 # SigmaOS-configuration-drift-detection
 
-- **Description:** Configuration Drift Detection
+- **Description:** Real file-integrity drift detection (aide/etckeeper-style).
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~629 non-empty LOC
 - **Tests:** `tests/` present

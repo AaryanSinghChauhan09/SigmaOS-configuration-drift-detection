@@ -1,10 +1,10 @@
 # SigmaOS-configuration-drift-detection
 
-Configuration Drift Detection
+Real file-integrity drift detection (aide/etckeeper-style).
 
 ## Overview
 
-`SigmaOS-configuration-drift-detection` — Configuration Drift Detection. It follows the fleet-wide
+`SigmaOS-configuration-drift-detection` — Real file-integrity drift detection (aide/etckeeper-style).. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 

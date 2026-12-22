@@ -3,7 +3,7 @@ name = "SigmaOS-configuration-drift-detection"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "Configuration Drift Detection"
+description = "Real file-integrity drift detection (aide/etckeeper-style)."
 upstream = []
 
 [contract]

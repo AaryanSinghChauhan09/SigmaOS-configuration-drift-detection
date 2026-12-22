@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** Configuration Drift Detection
+- **Description:** Real file-integrity drift detection (aide/etckeeper-style).
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-configuration-drift-detection` · Version `0.1.0` · Kind `declarative_config` · Category `Declarative Config`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No
