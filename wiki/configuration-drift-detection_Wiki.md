@@ -4,7 +4,7 @@ Configuration Drift Detection
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-configuration-drift-detection`
 - **Maturity:** Implemented
 - **Language:** rust
 
